@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Учет рабочего времени — синхронизация с Google Sheets</title>
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; padding:20px; margin:0; background:#f4f4f4; }
+    h1 { text-align:center }
+    form, .controls, table { width:100%; background:white; padding:15px; border-radius:10px; box-shadow:0 2px 5px rgba(0,0,0,0.08); margin-bottom:12px }
+    input, button, select { width:100%; padding:10px; margin-top:6px; border-radius:8px; border:1px solid #ccc; font-size:15px }
+    button { cursor:pointer }
+    table { border-collapse:collapse }
+    th, td { padding:8px; border-bottom:1px solid #eee; text-align:left }
+    .small { width:120px; display:inline-block }
+    .row { display:flex; gap:8px }
+    .row > * { flex:1 }
+    .right { text-align:right }
+    .notice { font-size:13px; color:#555 }
+  </style>
+</head>
+<body>
+  <h1>Учет рабочего времени</h1>
+
+  <div class="controls">
+    <div style="display:flex; gap:8px; margin-bottom:8px;">
+      <button id="authorize_button">Войти в Google</button>
+      <button id="signout_button" style="display:none">Выйти</button>
+      <button id="syncDown" style="flex:1">Загрузить из Google Sheets</button>
+      <button id="syncUp" style="flex:1">Отправить в Google Sheets</button>
+    </div>
+    <div class="notice">После первого входа нажми «Загрузить из Google Sheets», чтобы подгрузить существующие записи. При первом сохранении новые записи будут добавлены в таблицу.</div>
+  </div>
+
+  <form id="timeForm">
+    <label>Дата:
+      <input type="date" id="date" required />
+    </label>
+    <label>Время начала:
+      <input type="time" id="start" required />
+    </label>
+    <label>Время окончания:
+      <input type="time" id="end" required />
+    </label>
+    <div style="display:flex; gap:8px; margin-top:10px;">
+      <button type="submit">Добавить запись</button>
+      <button type="button" id="exportCsv">Экспорт в CSV</button>
+    </div>
+  </form>
+
+  <div style="margin-bottom:15px; padding:12px; background:white; border-radius:10px; box-shadow:0 2px 5px rgba(0,0,0,0.08);">
+    <strong>Итого часов: <span id="totalHours">0</span></strong>
+  </div>
+
+  <div style="display:flex; gap:10px; margin-bottom:10px;">
+    <label style="flex:1; background:white; padding:12px; border-radius:10px; box-shadow:0 1px 3px rgba(0,0,0,0.08);">
+      <input type="checkbox" id="darkToggle" /> Тёмная тема
+    </label>
+    <button id="clearBtn" style="flex:1; background:#f44336; color:white; border:none; padding:10px; border-radius:8px;">Очистить все записи</button>
+  </div>
+
+  <div id="summaries" style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px"></div>
+
+  <table id="timeTable">
+    <thead>
+      <tr>
+        <th>Дата</th>
+        <th>Начало</th>
+        <th>Окончание</th>
+        <th>Часы</th>
+        <th>Действия</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <!-- ------------- Google API configuration (заполни своими данными) ------------- -->
+  <!-- Получить CLIENT_ID и API_KEY нужно в Google Cloud Console, включить Google Sheets API и OAuth consent screen -->
+  <script>
+    // TODO: Вставь свои данные ниже
+    const CLIENT_ID = 'YOUR_CLIENT_ID.apps.googleusercontent.com'; // замените
+    const API_KEY = 'YOUR_API_KEY'; // замените
+    const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+    const DISCOVERY_DOC = 'https://sheets.googleapis.com/$discovery/rest?version=v4';
+    const SHEET_ID = 'YOUR_SHEET_ID'; // id таблицы (из URL)
+
+    // Формат листа таблицы:
+    // Ожидается, что в таблице есть заголовки: id,date,start,end,hours
+    // id — уникальный идентификатор записи (timestamp), нужен для синхронизации.
+  </script>
+
+  <!-- Google API client библиотека -->
+  <script async defer src="https://apis.google.com/js/api.js"></script>
+
+  <script>
+    // ---- локальный трекер (localStorage) ----
+    const form = document.getElementById('timeForm');
+    const tableBody = document.querySelector('#timeTable tbody');
+
+    function uid() { return Date.now().toString() + Math.floor(Math.random()*1000).toString(); }
+
+    function calculateHours(start, end) {
+      const s = new Date(`2000-01-01T${start}`);
+      const e = new Date(`2000-01-01T${end}`);
+      let diff = (e - s) / 1000 / 3600;
+      if (diff < 0) diff += 24;
+      return parseFloat(diff.toFixed(2));
+    }
+
+    function saveLocal(data) { localStorage.setItem('workTime', JSON.stringify(data)); }
+    function loadLocal() { return JSON.parse(localStorage.getItem('workTime') || '[]'); }
+
+    function render() {
+      const data = loadLocal();
+      tableBody.innerHTML = '';
+      data.forEach((r, i) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${r.date}</td>
+          <td>${r.start}</td>
+          <td>${r.end}</td>
+          <td>${r.hours}</td>
+          <td style="white-space:nowrap;"><button data-index="${i}" class="editBtn">Ред.</button> <button data-index="${i}" class="delBtn">Удал.</button></td>`;
+        tableBody.appendChild(tr);
+      });
+      attachRowHandlers();
+      calculateTotal();
+      calculateWeeklyMonthly();
+    }
+
+    function addEntry(entry) {
+      const data = loadLocal();
+      data.push(entry);
+      saveLocal(data);
+      render();
+    }
+
+    function attachRowHandlers() {
+      document.querySelectorAll('.delBtn').forEach(b => {
+        b.onclick = () => {
+          const idx = parseInt(b.dataset.index,10);
+          if (confirm('Удалить запись?')) {
+            const d = loadLocal(); d.splice(idx,1); saveLocal(d); render();
+          }
+        };
+      });
+      document.querySelectorAll('.editBtn').forEach(b => {
+        b.onclick = () => {
+          const idx = parseInt(b.dataset.index,10);
+          const d = loadLocal(); const r = d[idx];
+          document.getElementById('date').value = r.date;
+          document.getElementById('start').value = r.start;
+          document.getElementById('end').value = r.end;
+          d.splice(idx,1); saveLocal(d); render();
+        };
+      });
+    }
+
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      const date = document.getElementById('date').value;
+      const start = document.getElementById('start').value;
+      const end = document.getElementById('end').value;
+      const hours = calculateHours(start,end);
+      const entry = { id: uid(), date, start, end, hours };
+      addEntry(entry);
+      form.reset();
+    });
+
+    document.getElementById('exportCsv').onclick = () => {
+      const data = loadLocal();
+      let csv = 'id,Дата,Начало,Окончание,Часы\n';
+      data.forEach(r => csv += `${r.id},${r.date},${r.start},${r.end},${r.hours}\n`);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'work_time.csv';
+      link.click();
+    };
+
+    document.getElementById('clearBtn').onclick = () => {
+      if (confirm('Очистить все записи?')) { localStorage.removeItem('workTime'); render(); }
+    };
+
+    document.getElementById('darkToggle').onchange = (e) => {
+      if (e.target.checked) document.documentElement.style.background = '#121212', document.body.style.background = '#121212', document.body.style.color = '#e0e0e0';
+      else document.documentElement.style.background = '#f4f4f4', document.body.style.background = '#f4f4f4', document.body.style.color = '#000';
+    };
+
+    function calculateTotal() {
+      const data = loadLocal();
+      let total = 0; data.forEach(r => total += parseFloat(r.hours));
+      document.getElementById('totalHours').innerText = total.toFixed(2);
+    }
+
+    function calculateWeeklyMonthly() {
+      const data = loadLocal();
+      const weeks = {}; const months = {};
+      data.forEach(r => {
+        const dt = new Date(r.date);
+        const tmp = new Date(dt.getTime()); tmp.setHours(0,0,0,0);
+        tmp.setDate(tmp.getDate() + 4 - (tmp.getDay()||7));
+        const yearStart = new Date(tmp.getFullYear(),0,1);
+        const weekNo = Math.ceil((((tmp - yearStart) / 86400000) + 1)/7);
+        const weekKey = `${tmp.getFullYear()}-W${weekNo}`;
+        const monthKey = `${dt.getFullYear()}-${(dt.getMonth()+1).toString().padStart(2,'0')}`;
+        const hrs = parseFloat(r.hours);
+        weeks[weekKey] = (weeks[weekKey] || 0) + hrs;
+        months[monthKey] = (months[monthKey] || 0) + hrs;
+      });
+      const summaries = document.getElementById('summaries'); summaries.innerHTML = '';
+      const wdiv = document.createElement('div'); wdiv.style.background='white'; wdiv.style.padding='10px'; wdiv.style.borderRadius='8px'; wdiv.style.boxShadow='0 1px 3px rgba(0,0,0,0.08)'; wdiv.innerHTML='<strong>По неделям</strong>';
+      const wul = document.createElement('ul'); Object.keys(weeks).sort().reverse().forEach(k=>{ const li=document.createElement('li'); li.innerText=`${k}: ${weeks[k].toFixed(2)} ч`; wul.appendChild(li); }); wdiv.appendChild(wul);
+      const mdiv = document.createElement('div'); mdiv.style.background='white'; mdiv.style.padding='10px'; mdiv.style.borderRadius='8px'; mdiv.style.boxShadow='0 1px 3px rgba(0,0,0,0.08)'; mdiv.innerHTML='<strong>По месяцам</strong>';
+      const mul = document.createElement('ul'); Object.keys(months).sort().reverse().forEach(k=>{ const li=document.createElement('li'); li.innerText=`${k}: ${months[k].toFixed(2)} ч`; mul.appendChild(li); }); mdiv.appendChild(mul);
+      summaries.appendChild(wdiv); summaries.appendChild(mdiv);
+    }
+
+    // ---- Google API: авторизация и операции с Google Sheets ----
+    let tokenClient;
+    let gapiInited = false;
+    let gisInited = false;
+
+    function gapiLoaded() {
+      gapi.load('client', initializeGapiClient);
+    }
+
+    async function initializeGapiClient() {
+      try {
+        await gapi.client.init({ apiKey: API_KEY, discoveryDocs: [DISCOVERY_DOC] });
+        gapiInited = true;
+        maybeEnableButtons();
+      } catch (e) { console.error('Ошибка инициализации gapi.client', e); alert('Ошибка инициализации Google API. Проверьте API_KEY и подключение.'); }
+    }
+
+    function gisLoaded() {
+      tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: CLIENT_ID,
+        scope: SCOPE,
+        callback: '', // токен обрабатывается вручную
+      });
+      gisInited = true;
+      maybeEnableButtons();
+    }
+
+    function maybeEnableButtons() {
+      if (gapiInited && gisInited) {
+        document.getElementById('authorize_button').disabled = false;
+        document.getElementById('syncDown').disabled = false;
+        document.getElementById('syncUp').disabled = false;
+      }
+    }
+
+    // load gapi & google identity callbacks
+    window.addEventListener('load', () => {
+      // hooks for gapi & google identity
+      const script1 = document.createElement('script');
+      script1.src = 'https://apis.google.com/js/api.js';
+      script1.onload = gapiLoaded;
+      document.body.appendChild(script1);
+
+      const script2 = document.createElement('script');
+      script2.src = 'https://accounts.google.com/gsi/client';
+      script2.onload = gisLoaded;
+      document.body.appendChild(script2);
+
+      // button handlers
+      document.getElementById('authorize_button').onclick = handleAuth;
+      document.getElementById('signout_button').onclick = handleSignout;
+      document.getElementById('syncDown').onclick = syncDownFromSheet;
+      document.getElementById('syncUp').onclick = syncUpToSheet;
+
+      render();
+    });
+
+    function handleAuth() {
+      tokenClient.callback = async (resp) => {
+        if (resp.error) {
+          console.error('Ошибка токена', resp);
+          return;
+        }
+        document.getElementById('authorize_button').style.display = 'none';
+        document.getElementById('signout_button').style.display = 'inline-block';
+        console.log('Авторизован');
+      };
+      // запросим токен (всплывающее окно)
+      tokenClient.requestAccessToken({ prompt: 'consent' });
+    }
+
+    function handleSignout() {
+      // Удаляем токен — у google.accounts нет явной signout для токена initTokenClient
+      // Рекомендация: перенаправить на /logout или просто скрыть UI
+      document.getElementById('authorize_button').style.display = 'inline-block';
+      document.getElementById('signout_button').style.display = 'none';
+      alert('Чтобы полностью выйти, выйдите из аккаунта Google в браузере.');
+    }
+
+    // Helper: read all rows from sheet (assumes header row present)
+    async function readSheet() {
+      if (!gapiInited) throw new Error('gapi не инициализирован');
+      const range = 'Sheet1!A:E'; // A:id, B:date, C:start, D:end, E:hours
+      const resp = await gapi.client.sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range });
+      return resp.result.values || [];
+    }
+
+    // Helper: append rows
+    async function appendRows(rows) {
+      if (!gapiInited) throw new Error('gapi не инициализирован');
+      const params = { spreadsheetId: SHEET_ID, range: 'Sheet1!A:E', valueInputOption: 'RAW' };
+      const valueRangeBody = { values: rows };
+      const resp = await gapi.client.sheets.spreadsheets.values.append(params, valueRangeBody);
+      return resp;
+    }
+
+    // ----- Sync Down: загрузить записи из Google Sheets в localStorage (перезаписать локальные) -----
+    async function syncDownFromSheet() {
+      try {
+        document.getElementById('syncDown').disabled = true;
+        const rows = await readSheet();
+        if (rows.length <= 1) { alert('Таблица пуста или содержит только заголовки.'); document.getElementById('syncDown').disabled = false; return; }
+        // ожидаем заголовок в первой строке
+        const header = rows[0].map(h=>h.toLowerCase());
+        const dataRows = rows.slice(1);
+        const parsed = dataRows.map(r => {
+          return { id: r[0] || uid(), date: r[1]||'', start:r[2]||'', end:r[3]||'', hours: parseFloat(r[4]||0) };
+        });
+        saveLocal(parsed);
+        render();
+        alert('Данные загружены из Google Sheets.');
+      } catch (e) { console.error(e); alert('Ошибка загрузки: ' + e.message); }
+      document.getElementById('syncDown').disabled = false;
+    }
+
+    // ----- Sync Up: отправить локальные новые записи в Google Sheets (append) -----
+    async function syncUpToSheet() {
+      try {
+        document.getElementById('syncUp').disabled = true;
+        // прочитаем таблицу, чтобы понять существующие id
+        const rows = await readSheet();
+        const existingIds = new Set();
+        if (rows.length > 1) {
+          rows.slice(1).forEach(r => { if (r[0]) existingIds.add(r[0]); });
+        }
+        const local = loadLocal();
+        const toAppend = [];
+        local.forEach(r => {
+          if (!existingIds.has(r.id)) {
+            toAppend.push([r.id, r.date, r.start, r.end, r.hours.toString()]);
+          }
+        });
+        if (toAppend.length === 0) { alert('Новых записей для отправки нет.'); document.getElementById('syncUp').disabled = false; return; }
+        await appendRows(toAppend);
+        alert('Отправлено ' + toAppend.length + ' новых записей в Google Sheets.');
+      } catch (e) { console.error(e); alert('Ошибка отправки: ' + e.message); }
+      document.getElementById('syncUp').disabled = false;
+    }
+
+    // ---- замена placeholder-ов: предупреждение пользователю ----
+    (function checkConfig(){
+      if (CLIENT_ID.includes('YOUR_CLIENT_ID') || API_KEY.includes('YOUR_API_KEY') || SHEET_ID.includes('YOUR_SHEET_ID')) {
+        console.warn('Пожалуйста, заполните CLIENT_ID, API_KEY и SHEET_ID в коде. Инструкции внизу страницы.');
+      }
+    })();
+
+    // ---- end ----
+  </script>
+
+  <hr />
+  <div style="font-size:13px; color:#444; padding:10px;">
+    <h3>Инструкции по настройке Google Sheets синхронизации</h3>
+    <ol>
+      <li>Зайди в <strong>Google Cloud Console</strong> (console.cloud.google.com) и создай проект.</li>
+      <li>Включи API: <strong>Google Sheets API</strong> и <strong>Google Drive API</strong> (по желанию).</li>
+      <li>Перейди в <strong>Credentials</strong> и создай <em>OAuth 2.0 Client ID</em> (тип: Web application). В разделе Authorized JavaScript origins укажи URL где будешь запускать (например <code>http://localhost</code> или пусто для локального файла — лучше использовать локальный вебсервер или хостинг). Скопируй <code>CLIENT_ID</code>.</li>
+      <li>Создай API Key и вставь в <code>API_KEY</code>.</li>
+      <li>Создай Google Sheet. В первой строке сделай заголовки: <code>id,date,start,end,hours</code>. Скопируй ID таблицы из URL (часть между /d/ и /edit) и вставь в <code>SHEET_ID</code> в коде.</li>
+      <li>Открой HTML файл в браузере, нажми «Войти в Google» и разреши доступ к Google Sheets (prompt consent). Затем нажми «Загрузить из Google Sheets».</li>
+      <li>После этого при добавлении новых записей нажимай «Отправить в Google Sheets», чтобы добавленные локально записи были добавлены в таблицу (append).
+      </li>
+    </ol>
+
+    <strong>Ограничения и замечания</strong>
+    <ul>
+      <li>Текущее решение делает простую append-стратегию: новые локальные записи с уникальным id будут добавлены в конец таблицы при syncUp. При syncDown локальные данные будут перезаписаны данными из таблицы (простое поведение — можно изменить под merge).</li>
+      <li>Для более продвинутого двухстороннего мёрджа (конфликты, изменения в таблице) потребуется сервер или дополнительная логика сравнения timestamp/версия.</li>
+      <li>Если запускаешь HTML локально (file://), некоторые браузеры блокируют OAuth redirect — рекомендую запустить простой локальный сервер, например: <code>npx http-server</code> или Python: <code>python -m http.server 8000</code> и открыть <code>http://localhost:8000</code>.</li>
+    </ul>
+  </div>
+</body>
+</html>
